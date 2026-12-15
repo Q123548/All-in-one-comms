@@ -21,7 +21,7 @@ set_target_properties(drone PROPERTIES
     CXX_STANDARD 11
     CXX_STANDARD_REQUIRED YES
 )
-target_include_directories(drone PRIVATE "${WFB_SOURCE_DIR}")
+target_include_directories(drone PRIVATE "${WFB_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../include")
 target_compile_options(drone PRIVATE -fno-strict-aliasing -UNDEBUG)
 target_compile_definitions(drone PRIVATE
     ZFEX_UNROLL_ADDMUL_SIMD=8

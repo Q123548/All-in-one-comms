@@ -22,7 +22,7 @@ set_target_properties(gs PROPERTIES
     CXX_STANDARD 11
     CXX_STANDARD_REQUIRED YES
 )
-target_include_directories(gs PRIVATE "${WFB_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(gs PRIVATE "${WFB_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../include")
 target_compile_options(gs PRIVATE -fno-strict-aliasing -UNDEBUG)
 target_compile_definitions(gs PRIVATE
     ZFEX_UNROLL_ADDMUL_SIMD=8
