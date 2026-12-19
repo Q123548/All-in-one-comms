@@ -32,4 +32,28 @@ target_compile_definitions(drone PRIVATE
 )
 target_link_libraries(drone PRIVATE Wfb::Sodium Wfb::Pcap rt)
 
+# The RV1126B image SDK provides FFmpeg. Plain transmitters can build without it.
+find_path(AVFORMAT_INCLUDE_DIR libavformat/avformat.h)
+find_library(AVFORMAT_LIBRARY avformat)
+find_library(AVCODEC_LIBRARY avcodec)
+find_library(AVUTIL_LIBRARY avutil)
+if(AVFORMAT_INCLUDE_DIR AND AVFORMAT_LIBRARY AND AVCODEC_LIBRARY AND AVUTIL_LIBRARY)
+    add_executable(osd_source osd_source.cpp)
+    target_compile_features(osd_source PRIVATE cxx_std_11)
+    target_include_directories(osd_source PRIVATE "${AVFORMAT_INCLUDE_DIR}")
+    target_link_libraries(osd_source PRIVATE "${AVFORMAT_LIBRARY}" "${AVCODEC_LIBRARY}" "${AVUTIL_LIBRARY}")
+    if(rv_buildroot)
+        find_library(RV1126B_MPP_LIBRARY rockchip_mpp
+            PATHS "${CMAKE_SYSROOT}/usr/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+        if(NOT RV1126B_MPP_LIBRARY)
+            message(FATAL_ERROR "Missing rockchip_mpp in the RV1126B SDK sysroot")
+        endif()
+        find_package(Threads REQUIRED)
+        add_executable(mpp_camera mpp_camera.cpp)
+        target_compile_features(mpp_camera PRIVATE cxx_std_11)
+        target_include_directories(mpp_camera PRIVATE "${AVFORMAT_INCLUDE_DIR}")
+        target_link_libraries(mpp_camera PRIVATE Threads::Threads "${RV1126B_MPP_LIBRARY}" "${AVFORMAT_LIBRARY}" "${AVCODEC_LIBRARY}" "${AVUTIL_LIBRARY}")
+    endif()
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/../config/PlatformTargets.cmake")

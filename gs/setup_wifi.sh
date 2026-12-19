@@ -1,13 +1,83 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/bash
 
-if [[ ${1:-} == --help ]]; then
-    printf 'Usage: %s [interface [channel]]\nDefaults: wlx549c6a0b3091, channel 6, HT20.\n' "$0"
-    exit 0
-fi
-if (( $# > 2 )); then
-    printf 'Usage: %s [interface [channel]]\n' "$0" >&2
-    exit 2
-fi
+set -e
 
-exec bash "$(dirname -- "${BASH_SOURCE[0]}")/../scripts/setup_wifi.sh" "${1:-wlx549c6a0b3091}" "${2:-}"
+# ==============================
+# WiFi Configuration
+# ==============================
+
+WLAN="wlx549c6a0b3091"
+
+BAND="5G"
+BANDWIDTH="20"
+
+CHANNEL2G="6"
+CHANNEL5G="149"
+
+# 根据设备实际使用地区修改
+COUNTRY="CN"
+
+# ==============================
+# Parameter Selection
+# ==============================
+
+case "$BAND" in
+    5G)
+        CHANNEL="$CHANNEL5G"
+        ;;
+    2G)
+        CHANNEL="$CHANNEL2G"
+        ;;
+    *)
+        echo "Invalid band: $BAND"
+        exit 1
+        ;;
+esac
+
+case "$BANDWIDTH" in
+    20)
+        HTMODE="HT20"
+        ;;
+    40)
+        HTMODE="HT40+"
+        ;;
+    *)
+        echo "Invalid bandwidth: $BANDWIDTH"
+        exit 1
+        ;;
+esac
+
+# ==============================
+# WiFi Initialization
+# ==============================
+
+sudo nmcli device set "$WLAN" managed no
+
+sudo ip link set "$WLAN" down
+
+sudo iw reg set "$COUNTRY"
+
+sudo iw dev "$WLAN" set monitor otherbss
+
+sudo ip link set "$WLAN" up
+
+sudo iw dev "$WLAN" set channel "$CHANNEL" "$HTMODE"
+
+# 部分 Monitor 驱动不支持此操作
+sudo iw dev "$WLAN" set power_save off || true
+
+# ==============================
+# Status
+# ==============================
+
+echo "=============================="
+echo "Interface : $WLAN"
+echo "Band      : $BAND"
+echo "Channel   : $CHANNEL"
+echo "Bandwidth : $BANDWIDTH MHz"
+echo "HT Mode   : $HTMODE"
+echo "=============================="
+
+iw dev "$WLAN" info
+iw reg get
+ip -s link show "$WLAN"

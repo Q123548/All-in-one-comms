@@ -18,6 +18,8 @@ constexpr uint8_t radio_port = 0;
 constexpr uint64_t epoch = 0;
 constexpr int fec_k = 8;
 constexpr int fec_n = 12;
+// HT MCS requested by the transmitter. The receiver follows the rate of each frame.
+constexpr uint8_t mcs_index = 2;
 
 // Public test keys generated together with wfb_keygen. Use only for development.
 // Each array holds the local secret key followed by the peer public key.

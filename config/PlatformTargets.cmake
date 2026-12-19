@@ -3,11 +3,15 @@ if(COMMS_PLATFORM_SUBBUILD)
     return()
 endif()
 
-foreach(platform IN ITEMS pc rockchip)
+foreach(platform IN ITEMS pc rockchip rv1126b)
     set(toolchain_args)
     if(platform STREQUAL "rockchip")
         list(APPEND toolchain_args
             "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_CURRENT_LIST_DIR}/RockchipRK3566.cmake"
+        )
+    elseif(platform STREQUAL "rv1126b")
+        list(APPEND toolchain_args
+            "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_CURRENT_LIST_DIR}/RockchipRV1126B.cmake"
         )
     endif()
 
