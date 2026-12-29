@@ -115,6 +115,7 @@ int send_rtp(char **argv)
         "wfb_tx", "-K", key.path(), "-k", std::to_string(link_config::fec_k),
         "-n", std::to_string(link_config::fec_n), "-M", std::to_string(link_config::mcs_index),
         "-i", std::to_string(channel >> 8), "-p", std::to_string(channel & 255),
+        "-R", "1048576", // Allow a burst of RTP fragments from a large IDR frame.
         "-u", std::to_string(port), argv[2]
     };
     std::vector<char *> args;

@@ -192,7 +192,21 @@ OSD 延迟从编码完成后的 SEI 打标开始，到 PC 提交显示为止。�
 
 ### 使用 RV1126B SDK MPP 的实拍路径
 
-`mpp_camera` 使用 V4L2 从 `/dev/video12` 导出 NV12 DMA-BUF，并通过 MPP API 直接提交给 H.264 编码器。采集线程按 60 Hz 时间槽取帧，只保留一个待编码的最新帧，被替换的缓冲立即归还 V4L2。MPP 线程独占正在编码的 DMA-BUF，收到对应输出后归还缓冲。编码完成的 H.264 帧按顺序进入容量为 2 的队列。队列满时暂停提交新帧，采集线程仍更新最新帧。发送线程加入 OSD 遥测后封装 RTP 或 MPEG-TS。板端 stderr 每 60 帧报告平均采集到取帧耗时和 MPP 编码耗时。
+`mpp_camera` 使用 V4L2 从 `/dev/video12` 导出 NV12 DMA-BUF，并通过 MPP API 直接提交给 H.264 编码器。采集线程按 60 Hz 时间槽取帧，只保留一个待编码的最新帧，被替换的缓冲立即归还 V4L2。MPP 线程独占正在编码的 DMA-BUF，收到对应输出后归还缓冲。编码完成的 H.264 帧按顺序进入容量为 2 的队列。队列满时暂停提交新帧，采集线程仍更新最新帧。发送线程加入 OSD 遥测后封装 RTP 或 MPEG-TS。板端 stderr 每 60 个成功输出的帧报告一次分段平均耗时（ms）；定帧采集结束时也报告最后不足 60 帧的窗口。
+
+RTP 模式的测量边界如下。所有时间戳均使用 RV1126B 的单调时钟。
+
+| 字段 | 每帧测量范围 |
+|---|---|
+| `capture_to_dequeue` | V4L2 缓冲时间戳到成功取出缓冲 |
+| `dequeue_to_encode` | 取帧到开始调用 MPP 编码，包括等待编码线程 |
+| `encode` | 调用 MPP 编码到取得对应的 H.264 帧 |
+| `tx_queue_wait` | 编码包进入应用发送队列到发送线程将其取出 |
+| `rtp_packetize` | FFmpeg 写出该帧的总耗时扣除 UDP 写出回调时间 |
+| `udp_send` | 该帧所有 RTP 数据报写入并刷新至本机 UDP 传输层的累计耗时 |
+| `capture_to_rtp` | V4L2 缓冲时间戳到该帧最后一个 RTP 数据报本机写出完成 |
+
+总耗时还包含回收 DMA-BUF、复制编码数据、插入 SEI 等开销。测量止于本机 UDP 输出，之后的 WFB 发送、空口传输和地面解码另计。MPEG-TS 模式只报告采集、编码和队列相关项。
 
 在 PC 项目根目录交叉编译采集程序，头文件和 MPP 库均来自 RV1126B SDK 的 Buildroot staging 目录。RV1126B 的 libsodium 配置见构建小节。
 
@@ -212,6 +226,8 @@ cmake --build drone/build/rv1126b --target mpp_camera drone -j4
 /opt/drone/mpp_camera --rtp 5600
 ```
 
+若 PixelPilot 反复报告 RTP gap，可将上面的相机命令替换为 `/opt/drone/mpp_camera --rtp 5600 --bitrate-kbps 4000`，在相同距离和信道下对照 60 秒。默认编码目标为 8000 kbit/s。同步观察天空端 `packets dropped`、地面 WFB 的未恢复丢包以及 PixelPilot 的 RTP gap 次数。
+
 相机向本机 UDP 5600 发送 H.264 RTP（PT 96、90 kHz、每包最多 1200 字节）。`drone --rtp` 运行项目内置的 `wfb_tx`，使用公共配置的 FEC 4/6、MCS 和联调密钥，按数据报边界发送。地面端使用下面的配套接收命令。两个 `--rtp` 分别让 `gs` 保留包边界、让播放器解封 H.264 RTP。播放器需要 GStreamer 的 `rtpstreamdepay`、`rtpjitterbuffer` 和 `rtph264depay` 插件。
 
 ```bash
@@ -226,3 +242,51 @@ cd /opt/drone
 ```
 
 单独验证相机时可执行 `./mpp_camera 240 > camera.ts` 录制 240 个编码帧。OSD 的入队到显示提交仍从编码完成后的打标点起算；判断 100 ms 端到端目标时使用同框计时器。
+
+### 在 RV1126B 上用 perf 测量 drone 和 mpp_camera
+
+**测量实际推流时的 CPU 用时。** 按上文启动 RTP 发送器和相机，等视频稳定后，在板端第三个终端执行。以下命令假设两个程序各运行一个实例，板端已安装与内核配套的 `perf`，当前用户有性能计数权限。
+
+```sh
+(
+  drone_pid=$(pidof drone) || exit 1
+  camera_pid=$(pidof mpp_camera) || exit 1
+  perf stat -p "$drone_pid" --timeout 10000 -e task-clock -o /tmp/drone.perf &
+  drone_stat=$!
+  perf stat -p "$camera_pid" --timeout 10000 -e task-clock -o /tmp/mpp_camera.perf &
+  camera_stat=$!
+  wait "$drone_stat" && wait "$camera_stat" || exit 1
+  cat /tmp/drone.perf /tmp/mpp_camera.perf
+)
+```
+
+两份报告分别对应发送器和相机，各采样约 10 秒，采样结束后继续推流。`task-clock` 是该进程各线程累计占用 CPU 的时间，`seconds time elapsed` 是采样经过的墙钟时间。用 CPU 毫秒数除以墙钟毫秒数，得到平均占用的 CPU 核数。MPP 硬件编码及等待期间的耗时可结合相机 stderr 中的 `encode` 分段读数分析。
+
+**测量固定工作量从启动到退出的时间。** 使用空闲的相机和发送网卡，在板端运行以下 MPEG-TS 管道。相机输出 600 帧后关闭管道，发送器读到 EOF 后退出。两份报告均包含相应进程的启动和收尾。
+
+```sh
+cd /opt/drone
+perf stat -e task-clock -o /tmp/mpp_camera-600.perf -- ./mpp_camera 600 |
+  perf stat -e task-clock -o /tmp/drone-600.perf -- ./drone --stream wlan0 814735 253 8000
+cat /tmp/mpp_camera-600.perf /tmp/drone-600.perf
+```
+
+将 `wlan0` 替换为板端发送网卡。确认相机日志达到 `frames=600` 且发送器正常退出后，读取两份报告的 `seconds time elapsed`。两个程序并发运行，墙钟时间有重叠。每份报告的 `task-clock / 600` 给出对应进程平均每个输出帧的 CPU 开销。
+
+### RK3566 的 PixelPilot OSD
+
+在板端使用随项目提供的 PixelPilot OSD 布局和 `gs/display_pixelpilot.sh`。启动显示后，在另一个终端启动地面接收器：
+
+```sh
+./display_pixelpilot.sh
+# 另一个终端
+./gs --udp 5600 --pixelpilot-osd wlan1 - 814735 253
+```
+
+板端 `/root/display.sh` 默认启用 `/etc/pixelpilot/full_osd.json`。使用 `ENABLE_OSD=0 ./display.sh h264 5600` 可关闭叠加层。显示布局针对 480×800 屏，画面居中。
+
+- **AIR / RV1126B** 显示编码帧率、码率、CPU 温度、NV12 尺寸及步幅、H.264 配置和 CBR 范围。采集→取帧与编码时间给出最近样本；七段耗时取上一个已完成的 60 帧窗口平均值，单位 ms。使用板端 `/opt/drone/mpp_camera-timing --rtp 5600 --bitrate-kbps 4000` 可发送完整数据。旧版 V01/V02 SEI 仅显示它们实际携带的字段。
+- **GROUND / RK3566** 显示 WFB 收发包与字节数、会话公告与数据包、去重包数、FEC K/N、恢复和丢失数据包、分片、错误计数。每根天线按当前统计周期中采样最多的调制参数显示频率、MCS、带宽、样本数、RSSI 与 SNR 的最小/平均/最大值。接收统计周期为一秒。
+- PixelPilot 本机组件显示 DRM 提交帧率、解码分辨率、接收码率、解码至显示提交耗时、CPU 负载、IO 等待和 SoC 温度。天空端编码帧率与地面端提交帧率分别计算。
+
+`gs` 转发到本机 UDP 5600，并通过 `/run/pixelpilot.msg` 更新本地 OSD。空中端不发流时会显示等待遥测，地面端继续更新接收统计。

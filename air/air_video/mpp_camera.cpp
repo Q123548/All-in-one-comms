@@ -1,4 +1,4 @@
-// RV1126B ISP mainpath -> NV12 DMA-BUF -> MPP H.264 -> RTP/UDP or MPEG-TS.
+// RV1126B ISP mainpath -> NV12 DMA-BUF -> MPP H.264 -> RTP/UDP
 #include <cerrno>
 #include <condition_variable>
 #include <deque>
@@ -25,8 +25,12 @@ extern "C" {
 }
 
 namespace {
-constexpr int width = 1920, height = 1080, fps = 60, bitrate = 8000000;
-constexpr int min_bitrate = bitrate*15/16, max_bitrate = bitrate*17/16;
+constexpr int width = 1920, height = 1080, fps = 60;
+struct Rate {
+    int target;
+    int minimum() const { return target * 15 / 16; }
+    int maximum() const { return target * 17 / 16; }
+};
 constexpr int profile = 100, level = 42, cabac = 1, gop = fps, max_reenc = 0;
 constexpr auto capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 
@@ -131,7 +135,7 @@ struct Encoder {
         if (ctx) mpp_destroy(ctx);
     }
 
-    void init(int stride) {
+    void init(int stride, Rate rate) {
         checked(mpp_create(&ctx, &api), "create MPP");
         RK_S64 timeout = 1000;
         checked(api->control(ctx, MPP_SET_OUTPUT_TIMEOUT, &timeout), "set output timeout");
@@ -143,7 +147,7 @@ struct Encoder {
         set("prep:hor_stride", stride); set("prep:ver_stride", height);
         set("prep:format", MPP_FMT_YUV420SP);
         set("rc:mode", MPP_ENC_RC_MODE_CBR);
-        set("rc:bps_target", bitrate); set("rc:bps_max", max_bitrate); set("rc:bps_min", min_bitrate);
+        set("rc:bps_target", rate.target); set("rc:bps_max", rate.maximum()); set("rc:bps_min", rate.minimum());
         set("rc:fps_in_num", fps); set("rc:fps_out_num", fps);
         set("rc:fps_in_denom", 1); set("rc:fps_out_denom", 1);
         set("rc:gop", gop); set("rc:max_reenc_times", max_reenc);
@@ -173,7 +177,7 @@ struct PacketDeleter {
 
 struct Encoded {
     std::unique_ptr<AVPacket, PacketDeleter> packet;
-    int64_t pts, stamp, capture_us, encode_us;
+    int64_t pts, stamp, captured, capture_us, pre_encode_us, encode_us, queued;
 };
 
 struct Raw {
@@ -197,21 +201,86 @@ struct Pipeline {
     }
 };
 
+// Aggregate only completed frames. The final short window matters for finite captures.
+struct TimingWindow {
+    unsigned frames = 0, count = 0;
+    int64_t capture = 0, wait = 0, encode = 0, queue = 0, packetize = 0, send = 0, total = 0;
+
+    std::string last_rtp_window;
+
+    void report(bool rtp) {
+        if (!count) return;
+        const double divisor = count * 1000.;
+        fprintf(stderr, "MPP frames=%u samples=%u capture_to_dequeue=%.3f ms dequeue_to_encode=%.3f ms "
+                "encode=%.3f ms tx_queue_wait=%.3f ms", frames, count, capture / divisor, wait / divisor,
+                encode / divisor, queue / divisor);
+        if (rtp)
+            fprintf(stderr, " rtp_packetize=%.3f ms udp_send=%.3f ms capture_to_rtp=%.3f ms",
+                    packetize / divisor, send / divisor, total / divisor);
+        fputc('\n', stderr);
+        if (rtp) {
+            last_rtp_window.clear();
+            for (auto sum : {capture, wait, encode, queue, packetize, send, total}) {
+                if (!last_rtp_window.empty()) last_rtp_window += "|";
+                last_rtp_window += std::to_string(sum / count);
+            }
+        }
+        count = 0;
+        capture = wait = encode = queue = packetize = send = total = 0;
+    }
+};
+
 struct Output {
     AVFormatContext *mux = nullptr;
     AVStream *video = nullptr;
     video_tag::Telemetry telemetry;
+    AVIOContext *udp = nullptr;
+    AVIOContext *timed_io = nullptr;
+    int64_t send_us = 0, last_send = 0;
+    TimingWindow timing;
+
+    // FFmpeg flushes each complete RTP datagram to this callback. Forward it to
+    // its original RTP transport, preserving the RTP/RTCP destination handling.
+    static int send_datagram(void *opaque, uint8_t *data, int size) {
+        auto &out = *static_cast<Output *>(opaque);
+        const auto begin = now_us();
+        avio_write(out.udp, data, size);
+        avio_flush(out.udp);
+        out.last_send = now_us();
+        out.send_us += out.last_send - begin;
+        return out.udp->error < 0 ? out.udp->error : size;
+    }
+
+    void time_udp_output() {
+        constexpr int mtu = 1200;
+        auto *buffer = static_cast<uint8_t *>(av_malloc(mtu));
+        if (!buffer) throw std::bad_alloc();
+        timed_io = avio_alloc_context(buffer, mtu, 1, this, nullptr, send_datagram, nullptr);
+        if (!timed_io) {
+            av_free(buffer);
+            throw std::bad_alloc();
+        }
+        timed_io->max_packet_size = mtu;
+        udp = mux->pb;
+        mux->pb = timed_io;
+    }
+
     ~Output() {
+        if (timed_io) {
+            mux->pb = udp;
+            av_freep(&timed_io->buffer);
+            avio_context_free(&timed_io);
+        }
         if (mux) { avio_closep(&mux->pb); avformat_free_context(mux); }
     }
     std::string camera_config;
-    void init(int stride, unsigned port) {
+    void init(int stride, unsigned port, Rate rate) {
         camera_config = std::to_string(width) + "x" + std::to_string(height) + " NV12 stride=" +
             std::to_string(stride) + "x" + std::to_string(height) + " " + std::to_string(fps) +
             " FPS|H.264 profile=" + std::to_string(profile) + " level=" + std::to_string(level) +
             " CABAC=" + std::to_string(cabac) + " GOP=" + std::to_string(gop) + " reenc=" +
-            std::to_string(max_reenc) + "|CBR " + std::to_string(bitrate) + " bit/s [" +
-            std::to_string(min_bitrate) + ", " + std::to_string(max_bitrate) + "]";
+            std::to_string(max_reenc) + "|CBR " + std::to_string(rate.target) + " bit/s [" +
+            std::to_string(rate.minimum()) + ", " + std::to_string(rate.maximum()) + "]";
         std::string url = port ? "rtp://127.0.0.1:" + std::to_string(port) + "?pkt_size=1200" : "pipe:1";
         checked(avformat_alloc_output_context2(&mux, nullptr, port ? "rtp" : "mpegts", url.c_str()), "create mux");
         video = avformat_new_stream(mux, nullptr);
@@ -226,6 +295,7 @@ struct Output {
         checked(avio_open(&mux->pb, url.c_str(), AVIO_FLAG_WRITE), "open output");
         AVDictionary *options = nullptr;
         if (port) {
+            time_udp_output();
             mux->packet_size = 1200;
             av_dict_set(&options, "rtpflags", "skip_rtcp", 0);
             av_dict_set(&options, "payload_type", "96", 0);
@@ -236,14 +306,29 @@ struct Output {
         av_dict_free(&options);
         checked(rc, "write output header");
     }
-    void write(Encoded &frame) {
+    void write(Encoded &frame, int64_t popped) {
         auto *packet = frame.packet.get();
         telemetry.insert(packet, frame.pts, frame.stamp, camera_config + "|" + std::to_string(frame.capture_us) +
-                         "|" + std::to_string(frame.encode_us));
+                         "|" + std::to_string(frame.encode_us), timing.last_rtp_window);
         packet->stream_index = video->index;
         packet->pts = packet->dts = av_rescale_q(frame.pts, AV_TIME_BASE_Q, video->time_base);
         packet->duration = av_rescale_q(1, AVRational{1, fps}, video->time_base);
+        send_us = last_send = 0;
+        const auto begin = now_us();
         checked(av_write_frame(mux, packet), "write video frame");
+        const auto end = now_us();
+        if (udp) {
+            if (!last_send) throw std::runtime_error("RTP mux emitted no datagram for frame");
+            timing.packetize += end - begin - send_us;
+            timing.send += send_us;
+            timing.total += last_send - frame.captured;
+        }
+        timing.capture += frame.capture_us;
+        timing.wait += frame.pre_encode_us;
+        timing.encode += frame.encode_us;
+        timing.queue += popped - frame.queued;
+        ++timing.frames;
+        if (++timing.count == fps) timing.report(udp != nullptr);
     }
 };
 
@@ -289,7 +374,6 @@ void capture(Camera &cam, Pipeline &state) {
 }
 
 void encode(Camera &cam, Encoder &enc, Pipeline &state, unsigned limit) {
-    int64_t age_sum = 0, encode_sum = 0;
     for (unsigned frames = 0; !limit || frames < limit;) {
         Raw raw;
         {
@@ -321,29 +405,26 @@ void encode(Camera &cam, Encoder &enc, Pipeline &state, unsigned limit) {
         mpp_packet_deinit(&enc.packet);
         item.pts = raw.pts;
         item.stamp = stamp;
+        item.captured = raw.captured;
+        item.pre_encode_us = begin - raw.dequeued;
         item.capture_us = raw.dequeued - raw.captured;
         item.encode_us = stamp - begin;
-        age_sum += item.capture_us;
-        encode_sum += item.encode_us;
-        if (++frames % fps == 0) {
-            fprintf(stderr, "MPP frames=%u capture_to_dequeue=%.1f ms encode=%.1f ms\n",
-                    frames, age_sum / (fps*1000.), encode_sum / (fps*1000.));
-            age_sum = encode_sum = 0;
-        }
+        ++frames;
         std::lock_guard<std::mutex> lock(state.mutex);
+        item.queued = now_us();
         state.packets.push_back(std::move(item));
         state.finished = limit && frames == limit;
         state.changed.notify_all();
     }
 }
 
-void run(unsigned limit, unsigned port) {
+void run(unsigned limit, unsigned port, Rate rate) {
     Camera cam;
     Encoder enc;
     Output out;
     cam.open_mainpath();
-    enc.init(cam.stride);
-    out.init(cam.stride, port);
+    enc.init(cam.stride, rate);
+    out.init(cam.stride, port, rate);
     Pipeline state;
     std::thread encoder;
     std::thread camera([&] {
@@ -355,20 +436,23 @@ void run(unsigned limit, unsigned port) {
         });
         for (;;) {
             Encoded item;
+            int64_t popped;
             {
                 std::unique_lock<std::mutex> lock(state.mutex);
                 state.changed.wait(lock, [&] { return state.error || state.finished || !state.packets.empty(); });
                 if (state.error || state.packets.empty()) break;
                 item = std::move(state.packets.front());
                 state.packets.pop_front();
+                popped = now_us();
                 state.changed.notify_all();
             }
-            out.write(item);
+            out.write(item, popped);
         }
     } catch (...) { state.fail(); }
     camera.join();
     if (encoder.joinable()) encoder.join();
     if (state.error) std::rethrow_exception(state.error);
+    out.timing.report(port != 0);
     checked(av_write_trailer(out.mux), "finish output");
 }
 
@@ -389,8 +473,13 @@ int main(int argc, char **argv) {
             if (++arg == argc || !(port = parse_number(argv[arg++], 65534)))
                 throw std::invalid_argument("expected local RTP port 1..65534");
         }
+        unsigned kbps = 8000;
+        if (arg < argc && !strcmp(argv[arg], "--bitrate-kbps")) {
+            if (++arg == argc || !(kbps = parse_number(argv[arg++], 50000)))
+                throw std::invalid_argument("expected bitrate 1..50000 kbit/s");
+        }
         unsigned frames = arg < argc ? parse_number(argv[arg++], 10000000) : 0;
-        if (arg != argc) throw std::invalid_argument("usage: mpp_camera [--rtp PORT] [frames]");
-        run(frames, port);
+        if (arg != argc) throw std::invalid_argument("usage: mpp_camera [--rtp PORT] [--bitrate-kbps RATE] [frames]");
+        run(frames, port, Rate{static_cast<int>(kbps * 1000)});
     } catch (const std::exception &e) { fprintf(stderr, "mpp_camera: %s\n", e.what()); return 1; }
 }

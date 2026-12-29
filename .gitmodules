@@ -1,0 +1,3 @@
+[submodule "lib/wfb-ng"]
+	path = lib/wfb-ng
+	url = https://github.com/svpcom/wfb-ng.git

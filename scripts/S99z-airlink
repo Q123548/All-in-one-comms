@@ -1,0 +1,72 @@
+#!/bin/bash
+set -eu
+cd /root
+exec 9>/run/airlink.lock
+flock -x 9
+
+running() {
+    local pid
+    read -r pid < "/run/airlink-$1.pid" 2>/dev/null || return 1
+    [[ $(readlink "/proc/$pid/exe") == "/root/$1" ]]
+}
+
+launch() {
+    local program=$1
+    shift
+    "./$program" "$@" 9>&- </dev/null >/dev/null 2> >(exec 9>&-; exec logger -t "$program" >/dev/null 2>&1) &
+    echo "$!" > "/run/airlink-$program.pid"
+}
+
+stop_one() {
+    if [[ -f /run/airlink-$1.pid ]] && running "$1"; then
+        kill "$(cat "/run/airlink-$1.pid")"
+        for ((i=0; i<50; i++)); do
+            running "$1" || break
+            sleep 0.1
+        done
+        running "$1" && return 1
+    fi
+    rm -f "/run/airlink-$1.pid"
+}
+
+start() {
+    for ((i=0; i<30; i++)); do
+        [[ -e /sys/class/net/wlan0 && -c /dev/video12 ]] && break
+        sleep 1
+    done
+    [[ -e /sys/class/net/wlan0 && -c /dev/video12 ]] || { echo "Waiting for wlan0 or /dev/video12 timed out" >&2; return 1; }
+    if [[ ! -f /run/airlink-drone.pid ]] || ! running drone; then
+        ./setup_wifi.sh
+        launch drone --rtp wlan0 814735 253 5600
+    fi
+    for ((i=0; i<50; i++)); do
+        running drone || { echo "drone exited" >&2; return 1; }
+        if ss -lunp 'sport = :5600' | grep -Fq "pid=$(cat /run/airlink-drone.pid),"; then
+            break
+        fi
+        sleep 0.1
+    done
+    ((i < 50)) || { echo "drone failed to bind UDP 5600" >&2; stop_one drone; return 1; }
+    if [[ ! -f /run/airlink-mpp_camera.pid ]] || ! running mpp_camera; then
+        launch mpp_camera --rtp 5600
+        sleep 1
+    fi
+    running mpp_camera || { echo "mpp_camera exited" >&2; stop_one drone; return 1; }
+}
+
+case "${1:-}" in
+    start) start ;;
+    stop) stop_one mpp_camera; stop_one drone ;;
+    status)
+        result=0
+        for program in drone mpp_camera; do
+            if [[ -f /run/airlink-$program.pid ]] && running "$program"; then
+                echo "$program running ($(cat "/run/airlink-$program.pid"))"
+            else
+                echo "$program stopped"
+                result=1
+            fi
+        done
+        exit "$result" ;;
+    *) echo "Usage: $0 {start|stop|status}" >&2; exit 2 ;;
+esac

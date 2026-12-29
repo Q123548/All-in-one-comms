@@ -39,7 +39,7 @@ class Telemetry {
     int64_t window = AV_NOPTS_VALUE, bytes = 0, frames = 0;
 
 public:
-    void insert(AVPacket *p, int64_t us, int64_t stamp, const std::string &camera = {})
+    void insert(AVPacket *p, int64_t us, int64_t stamp, const std::string &camera = {}, const std::string &timings = {})
     {
         if (window == AV_NOPTS_VALUE) window = us;
         if (us - window >= 1000000) {
@@ -55,10 +55,11 @@ public:
             next_temp = Clock::now() + std::chrono::seconds(1);
         }
         // Printable UUID + printable fields need no H.264 emulation-prevention escapes.
-        std::string data = std::string(camera.empty() ? "WFB-OSD-2026-V01|" : "WFB-OSD-2026-V02|") +
+        std::string data = std::string(!timings.empty() ? "WFB-OSD-2026-V03|" : camera.empty() ? "WFB-OSD-2026-V01|" : "WFB-OSD-2026-V02|") +
             std::to_string(stamp) + "|" +
             std::to_string(temp) + "|" + std::to_string(fps100) + "|" + std::to_string(kbps) + "|";
         if (!camera.empty()) data += camera + "|";
+        if (!timings.empty()) data += timings + "|";
         std::vector<uint8_t> sei{0, 0, 0, 1, 6, 5};
         size_t remaining = data.size();
         while (remaining >= 255) { sei.push_back(255); remaining -= 255; }
